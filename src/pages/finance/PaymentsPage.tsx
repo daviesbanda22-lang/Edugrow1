@@ -55,11 +55,19 @@ export function PaymentsPage() {
 
   async function load() {
     setLoading(true);
-    const [p, s, a] = await Promise.all([
+    const [p, s, a, c] = await Promise.all([
       supabase.from('payments').select('*, student:students(id, first_name, last_name, admission_number)').eq('school_id', schoolId!).order('payment_date', { ascending: false }),
       supabase.from('students').select('id, first_name, last_name, admission_number').eq('school_id', schoolId!).in('status', ['active']),
       schoolId ? supabase.from('payment_allocations').select('*, student_charge:student_charges(*), student:students(id, first_name, last_name)').eq('school_id', schoolId) : { data: null },
+      supabase
+        .from('student_charges')
+        .select('*, fee_structure:fee_structures(*, fee_type:fee_types(id, name))')
+        .eq('school_id', schoolId!)
+        .in('status', ['pending', 'partial'])
+        .gt('balance', 0)
+        .order('created_at', { ascending: true }),
     ]);
+    if (c.error) toast.error(`Could not load outstanding charges: ${c.error.message}`);
     const rawPayments = (p.data ?? []) as PaymentDetail[];
     const allocations = (a.data ?? []) as (Omit<PaymentAllocation, 'student_charge' | 'student'> & { student_charge?: StudentCharge; student?: Student })[];
 
@@ -72,7 +80,7 @@ export function PaymentsPage() {
       receipt: recMap.get(pay.id) ?? undefined,
     })));
     setStudents((s.data ?? []) as Student[]);
-    setCharges((s.data ?? []) as unknown as StudentCharge[]);
+    setCharges((c.data ?? []) as StudentCharge[]);
     setLoading(false);
   }
 
@@ -80,7 +88,20 @@ export function PaymentsPage() {
     if (!formStudent) { toast.error('Select a student'); return; }
     const amount = parseFloat(formAmount);
     if (isNaN(amount) || amount <= 0) { toast.error('Enter a valid amount'); return; }
+    if (outstandingCharges.length === 0) { toast.error('This student has no outstanding charges to allocate against'); return; }
     const allocations = allocationDrafts.filter((d) => parseFloat(d.amount) > 0);
+    if (allocations.length === 0) { toast.error('Add at least one allocation'); return; }
+    const seen = new Set<string>();
+    for (const d of allocations) {
+      const charge = outstandingCharges.find((ch) => ch.id === d.chargeId);
+      if (!charge) { toast.error('Each allocation must reference an outstanding charge for this student'); return; }
+      if (seen.has(charge.id)) { toast.error('A charge can only be allocated once per payment'); return; }
+      seen.add(charge.id);
+      if (parseFloat(d.amount) - Number(charge.balance) > 0.001) {
+        toast.error(`Allocation exceeds the ${formatZMW(charge.balance)} balance on ${charge.fee_structure?.fee_type?.name ?? 'charge'}`);
+        return;
+      }
+    }
     const totalAlloc = allocations.reduce((s, d) => s + parseFloat(d.amount), 0);
     if (Math.abs(totalAlloc - amount) > 0.001) {
       toast.error(`Allocation total (${formatZMW(totalAlloc)}) must equal payment amount (${formatZMW(amount)})`);
@@ -97,10 +118,10 @@ export function PaymentsPage() {
       p_reference_number: formRef || null,
       p_notes: formNotes || null,
       p_confirmed: true,
-      p_allocations: JSON.stringify(allocations.map(a => ({
+      p_allocations: allocations.map((a) => ({
         charge_id: a.chargeId,
         amount: parseFloat(a.amount),
-      })))
+      })),
     });
 
     if (rpcError) {
@@ -248,12 +269,13 @@ export function PaymentsPage() {
           <div>
             <div className="mb-2 flex items-center justify-between">
               <p className="text-sm font-medium text-slate-700">Allocations</p>
-              <Button variant="ghost" size="sm" onClick={addAllocationDraft}>Add allocation</Button>
+              <Button variant="ghost" size="sm" onClick={addAllocationDraft} disabled={outstandingCharges.length === 0}>Add allocation</Button>
             </div>
             {allocationDrafts.map((d, i) => (
               <div key={i} className="mb-2 flex gap-2">
                 <Select
                   value={d.chargeId}
+                  placeholder="Select charge"
                   onChange={(e) => updateDraft(i, 'chargeId', e.target.value)}
                   options={outstandingCharges.map((c) => ({ value: c.id, label: `${c.fee_structure?.fee_type?.name ?? 'Charge'} - ${formatZMW(c.balance)} balance` }))}
                 />
