@@ -217,7 +217,11 @@ export interface Payment {
   notes: string | null;
   received_by: string | null;
   status: string;
+  cancelled_by?: string | null;
+  cancelled_at?: string | null;
+  cancellation_reason?: string | null;
   student?: Student;
+  canceller?: Pick<Profile, 'first_name' | 'last_name' | 'email'> | null;
 }
 
 export interface PaymentAllocation {

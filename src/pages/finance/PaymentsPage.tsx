@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Plus, XCircle } from 'lucide-react';
 import toast from 'react-hot-toast';
 import { useAuth } from '@/hooks/useAuth';
@@ -13,9 +13,16 @@ import { Select } from '@/components/ui/Select';
 import { Badge } from '@/components/ui/Badge';
 import { Modal } from '@/components/ui/Modal';
 import { EmptyState } from '@/components/ui/EmptyState';
-import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
 import { Table, TableHeader, TableBody, TableRow, Th, Td } from '@/components/ui/Table';
 import type { Payment, Student, StudentCharge, PaymentAllocation, Receipt } from '@/types';
+
+const CANCEL_REASON_MIN = 5;
+const CANCEL_REASON_MAX = 500;
+
+function formatCanceller(p: Payment) {
+  const name = [p.canceller?.first_name, p.canceller?.last_name].filter(Boolean).join(' ');
+  return name || p.canceller?.email || 'Unknown user';
+}
 
 interface PaymentDetail extends Payment {
   student?: Student;
@@ -41,6 +48,10 @@ export function PaymentsPage() {
   const [selectedPayment, setSelectedPayment] = useState<PaymentDetail | null>(null);
   const [canceling, setCanceling] = useState<Payment | null>(null);
   const [cancelLoading, setCancelLoading] = useState(false);
+  const [cancelReason, setCancelReason] = useState('');
+  const [cancelStep, setCancelStep] = useState<'reason' | 'confirm'>('reason');
+  const [cancelError, setCancelError] = useState('');
+  const cancelInFlight = useRef(false);
 
   const [formStudent, setFormStudent] = useState('');
   const [formAmount, setFormAmount] = useState('');
@@ -56,7 +67,7 @@ export function PaymentsPage() {
   async function load() {
     setLoading(true);
     const [p, s, a, c] = await Promise.all([
-      supabase.from('payments').select('*, student:students(id, first_name, last_name, admission_number)').eq('school_id', schoolId!).order('payment_date', { ascending: false }),
+      supabase.from('payments').select('*, student:students(id, first_name, last_name, admission_number), canceller:profiles!payments_cancelled_by_fkey(first_name, last_name, email)').eq('school_id', schoolId!).order('payment_date', { ascending: false }),
       supabase.from('students').select('id, first_name, last_name, admission_number').eq('school_id', schoolId!).in('status', ['active']),
       schoolId ? supabase.from('payment_allocations').select('*, student_charge:student_charges(*), student:students(id, first_name, last_name)').eq('school_id', schoolId) : { data: null },
       supabase
@@ -67,6 +78,7 @@ export function PaymentsPage() {
         .gt('balance', 0)
         .order('created_at', { ascending: true }),
     ]);
+    if (p.error) toast.error(`Could not load payments: ${p.error.message}`);
     if (c.error) toast.error(`Could not load outstanding charges: ${c.error.message}`);
     const rawPayments = (p.data ?? []) as PaymentDetail[];
     const allocations = (a.data ?? []) as (Omit<PaymentAllocation, 'student_charge' | 'student'> & { student_charge?: StudentCharge; student?: Student })[];
@@ -144,20 +156,48 @@ export function PaymentsPage() {
     load();
   }
 
-  async function cancelPayment() {
-    if (!canceling) return;
-    setCancelLoading(true);
-    await supabase.from('payments').update({ status: 'cancelled' }).eq('id', canceling.id);
-    await createAuditLog({
-      schoolId,
-      action: 'payment.cancelled',
-      entityType: 'payment',
-      entityId: canceling.id,
-      metadata: { amount: canceling.amount, student: canceling.student_id },
-    });
-    toast.success('Payment cancelled');
-    setCancelLoading(false);
+  function openCancel(pay: Payment) {
+    setCanceling(pay);
+    setCancelReason('');
+    setCancelStep('reason');
+    setCancelError('');
+  }
+
+  function closeCancel() {
+    if (cancelInFlight.current) return;
     setCanceling(null);
+  }
+
+  function continueCancel() {
+    const reason = cancelReason.trim();
+    if (reason.length < CANCEL_REASON_MIN) { setCancelError(`Please enter a reason of at least ${CANCEL_REASON_MIN} characters.`); return; }
+    if (reason.length > CANCEL_REASON_MAX) { setCancelError(`The reason must be ${CANCEL_REASON_MAX} characters or fewer.`); return; }
+    setCancelError('');
+    setCancelStep('confirm');
+  }
+
+  async function cancelPayment() {
+    if (!canceling || !schoolId || cancelInFlight.current) return;
+    cancelInFlight.current = true;
+    setCancelLoading(true);
+    const { data, error } = await supabase.rpc('cancel_payment', {
+      p_school_id: schoolId,
+      p_payment_id: canceling.id,
+      p_reason: cancelReason.trim(),
+    });
+    cancelInFlight.current = false;
+    setCancelLoading(false);
+
+    if (error || data?.success !== true) {
+      const message = error?.message ?? 'The payment could not be cancelled.';
+      setCancelError(message);
+      toast.error(`Cancellation failed: ${message}`);
+      return;
+    }
+
+    toast.success(data.receipt_number ? `Payment ${data.receipt_number} cancelled` : 'Payment cancelled');
+    setCanceling(null);
+    setSelectedPayment(null);
     load();
   }
 
@@ -239,10 +279,15 @@ export function PaymentsPage() {
                   <Td className="font-medium">{formatZMW(pay.amount)}</Td>
                   <Td>{formatPaymentMethod(pay.payment_method)}</Td>
                   <Td>{pay.reference_number ?? '--'}</Td>
-                  <Td><Badge color={PAYMENT_STATUS_COLOR[pay.status]}>{pay.status}</Badge></Td>
+                  <Td>
+                    <Badge color={PAYMENT_STATUS_COLOR[pay.status]}>{pay.status}</Badge>
+                    {pay.status === 'cancelled' && pay.cancellation_reason && (
+                      <p className="mt-1 max-w-[16rem] truncate text-xs text-slate-500" title={pay.cancellation_reason}>{pay.cancellation_reason}</p>
+                    )}
+                  </Td>
                   <Td>
                     {currentRole === 'school_admin' && pay.status === 'confirmed' && (
-                      <Button variant="ghost" size="sm" onClick={(e) => { e.stopPropagation(); setCanceling(pay); }}>
+                      <Button variant="ghost" size="sm" title="Cancel payment" aria-label="Cancel payment" onClick={(e) => { e.stopPropagation(); openCancel(pay); }}>
                         <XCircle className="h-4 w-4" />
                       </Button>
                     )}
@@ -307,6 +352,17 @@ export function PaymentsPage() {
               {selectedPayment.reference_number && <div className="flex justify-between"><span className="text-slate-500">Reference</span><span>{selectedPayment.reference_number}</span></div>}
               {selectedPayment.receipt && <div className="flex justify-between"><span className="text-slate-500">Receipt</span><span>{selectedPayment.receipt.receipt_number}</span></div>}
             </div>
+            {selectedPayment.status === 'cancelled' && (
+              <div className="rounded-lg border border-red-100 bg-red-50 p-3 text-sm">
+                <p className="mb-2 font-medium text-red-800">Cancelled</p>
+                <div className="grid gap-1 text-red-900">
+                  {selectedPayment.cancelled_at && <div className="flex justify-between gap-4"><span className="text-red-700">Date</span><span>{new Date(selectedPayment.cancelled_at).toLocaleString()}</span></div>}
+                  {selectedPayment.cancelled_by && <div className="flex justify-between gap-4"><span className="text-red-700">By</span><span>{formatCanceller(selectedPayment)}</span></div>}
+                  {selectedPayment.cancellation_reason && <div><span className="text-red-700">Reason</span><p className="mt-0.5 whitespace-pre-wrap break-words">{selectedPayment.cancellation_reason}</p></div>}
+                  {!selectedPayment.cancelled_at && !selectedPayment.cancellation_reason && <p className="text-red-700">No cancellation details were recorded for this payment.</p>}
+                </div>
+              </div>
+            )}
             {selectedPayment.allocations && selectedPayment.allocations.length > 0 && (
               <div>
                 <p className="mb-2 text-sm font-medium text-slate-700">Allocations</p>
@@ -322,16 +378,60 @@ export function PaymentsPage() {
         </Modal>
       )}
 
-      <ConfirmDialog
-        open={!!canceling}
-        onClose={() => setCanceling(null)}
-        onConfirm={cancelPayment}
-        title="Cancel Payment?"
-        description="This will mark the payment as cancelled and restore affected charge balances. The payment record is kept for history."
-        confirmLabel="Cancel Payment"
-        danger
-        loading={cancelLoading}
-      />
+      <Modal open={!!canceling} onClose={closeCancel} title="Cancel Payment">
+        {canceling && (
+          <div className="space-y-4">
+            <div className="grid gap-1 rounded-lg bg-slate-50 p-3 text-sm">
+              <div className="flex justify-between"><span className="text-slate-500">Student</span><span>{canceling.student?.first_name} {canceling.student?.last_name}</span></div>
+              <div className="flex justify-between"><span className="text-slate-500">Amount</span><span className="font-medium">{formatZMW(canceling.amount)}</span></div>
+              <div className="flex justify-between"><span className="text-slate-500">Date</span><span>{canceling.payment_date}</span></div>
+            </div>
+
+            {cancelStep === 'reason' ? (
+              <div>
+                <label htmlFor="cancel-reason" className="mb-1.5 block text-sm font-medium text-slate-700">Reason for cancellation</label>
+                <textarea
+                  id="cancel-reason"
+                  rows={3}
+                  maxLength={CANCEL_REASON_MAX}
+                  value={cancelReason}
+                  onChange={(e) => { setCancelReason(e.target.value); if (cancelError) setCancelError(''); }}
+                  placeholder="e.g. Payment entered twice by mistake"
+                  className={`block w-full rounded-lg border px-3 py-2 text-sm text-slate-900 shadow-sm placeholder:text-slate-400 focus:outline-none focus:ring-2 ${cancelError ? 'border-red-300 focus:border-red-500 focus:ring-red-200' : 'border-slate-300 focus:border-teal-500 focus:ring-teal-200'}`}
+                />
+                <div className="mt-1.5 flex justify-between text-xs text-slate-500">
+                  <span>Recorded permanently with the payment and in the audit log.</span>
+                  <span>{cancelReason.trim().length}/{CANCEL_REASON_MAX}</span>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-2 text-sm text-slate-600">
+                <p>The payment will be marked as cancelled and the affected charge balances will be restored. The payment, its allocations and receipt are kept for history. This cannot be undone.</p>
+                <div className="rounded-lg border border-slate-200 p-3">
+                  <p className="text-xs font-medium uppercase tracking-wide text-slate-500">Reason</p>
+                  <p className="mt-1 whitespace-pre-wrap break-words text-slate-900">{cancelReason.trim()}</p>
+                </div>
+              </div>
+            )}
+
+            {cancelError && <p className="rounded-lg bg-red-50 px-3 py-2 text-sm text-red-700" role="alert">{cancelError}</p>}
+
+            <div className="flex justify-end gap-3">
+              {cancelStep === 'reason' ? (
+                <>
+                  <Button variant="ghost" size="sm" onClick={closeCancel}>Keep Payment</Button>
+                  <Button variant="danger" size="sm" onClick={continueCancel}>Continue</Button>
+                </>
+              ) : (
+                <>
+                  <Button variant="ghost" size="sm" onClick={() => { setCancelStep('reason'); setCancelError(''); }} disabled={cancelLoading}>Back</Button>
+                  <Button variant="danger" size="sm" onClick={cancelPayment} loading={cancelLoading} disabled={cancelLoading}>Cancel Payment</Button>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+      </Modal>
     </div>
   );
 }
